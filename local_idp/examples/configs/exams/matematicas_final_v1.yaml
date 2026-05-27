@@ -1,0 +1,44 @@
+id: matematicas_final_v1
+language: es
+models:
+  ocr: gpt-5.4-mini
+  extraction: gpt-5.4-mini
+  grading: gpt-5.4-mini
+
+fields:
+  student_name:
+    type: string
+    required: true
+    description: Full student name written on the exam.
+  student_id:
+    type: string
+    required: false
+    description: Optional student identifier.
+
+questions:
+  - id: q1
+    max_points: 2
+    type: exact
+    prompt: "Resultado de 2 + 2"
+    expected_answer: "4"
+  - id: q2
+    max_points: 4
+    type: rubric
+    prompt: "Explica el teorema de Pitagoras"
+    rubric:
+      - id: formula
+        points: 1
+        description: "Incluye a^2 + b^2 = c^2"
+      - id: explanation
+        points: 3
+        description: "Explica correctamente cuando se aplica"
+
+rules:
+  - id: required_student_name
+    type: required_field
+    path: student_name
+  - id: total_score_range
+    type: numeric_range
+    path: total_score
+    min: 0
+    max: 6
