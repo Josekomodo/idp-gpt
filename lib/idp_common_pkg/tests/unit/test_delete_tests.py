@@ -1,0 +1,192 @@
+"""
+Unit tests for delete_tests Lambda function.
+"""
+
+import json
+import os
+import sys
+from unittest.mock import Mock, patch
+
+import pytest
+from botocore.exceptions import ClientError
+
+# Mock the logger before importing index
+sys.modules["idp_common_pkg"] = Mock()
+sys.modules["idp_common_pkg.logger"] = Mock()
+
+# Mock boto3 before importing the Lambda module to prevent NoRegionError
+# The Lambda creates boto3 clients at module level which requires AWS region
+with patch("boto3.resource") as mock_resource, patch("boto3.client") as mock_client:
+    mock_resource.return_value = Mock()
+    mock_client.return_value = Mock()
+
+    # Add the lambda directory to the path for importing
+    lambda_path = os.path.join(
+        os.path.dirname(__file__), "../../../../nested/appsync/src/lambda/delete_tests"
+    )
+    sys.path.insert(0, lambda_path)
+
+    import index  # type: ignore[import-untyped]  # noqa: E402
+
+
+@pytest.mark.unit
+@patch.dict(
+    os.environ,
+    {
+        "TRACKING_TABLE_NAME": "test-table",
+        "DELETE_DOCUMENT_FUNCTION_NAME": "delete-func",
+        "BASELINE_BUCKET": "test-baseline-bucket",
+    },
+)
+def test_lambda_handler_success():
+    """Test successful deletion of test runs."""
+    # Setup - configure the already-mocked clients
+    mock_table = Mock()
+    index.dynamodb.Table.return_value = mock_table
+
+    # Mock S3 paginator for baseline file deletion
+    mock_paginator = Mock()
+    index.s3.get_paginator.return_value = mock_paginator
+    mock_paginator.paginate.return_value = [
+        {"Contents": [{"Key": "test1/baseline1.json"}]},
+        {"Contents": [{"Key": "test2/baseline2.json"}]},
+    ]
+
+    # Mock get_item responses
+    mock_table.get_item.side_effect = [
+        {"Item": {"Files": ["file1.pdf", "file2.pdf"]}},
+        {"Item": {"Files": ["file3.pdf"]}},
+    ]
+
+    event = {"arguments": {"testRunIds": ["test1", "test2"]}}
+    context = Mock()
+
+    # Execute
+    result = index.lambda_handler(event, context)
+
+    # Verify
+    assert result is True
+    assert mock_table.get_item.call_count == 2
+    assert mock_table.delete_item.call_count == 2
+
+    # Verify lambda invocation with all document keys
+    index.lambda_client.invoke.assert_called_once()
+    call_args = index.lambda_client.invoke.call_args
+    payload = json.loads(call_args[1]["Payload"])
+    expected_keys = ["test1/file1.pdf", "test1/file2.pdf", "test2/file3.pdf"]
+    assert payload["arguments"]["objectKeys"] == expected_keys
+
+
+@pytest.mark.unit
+@patch.dict(
+    os.environ,
+    {
+        "TRACKING_TABLE_NAME": "test-table",
+        "DELETE_DOCUMENT_FUNCTION_NAME": "delete-func",
+        "BASELINE_BUCKET": "test-baseline-bucket",
+    },
+)
+def test_lambda_handler_test_run_not_found():
+    """Test handling when test run is not found."""
+    mock_table = Mock()
+    index.dynamodb.Table.return_value = mock_table
+    mock_table.get_item.return_value = {}  # No Item key
+
+    # Mock S3 paginator
+    mock_paginator = Mock()
+    index.s3.get_paginator.return_value = mock_paginator
+    mock_paginator.paginate.return_value = []
+
+    # Reset mock for this test
+    index.lambda_client.reset_mock()
+
+    event = {"arguments": {"testRunIds": ["nonexistent"]}}
+    context = Mock()
+
+    result = index.lambda_handler(event, context)
+
+    assert result is False
+    mock_table.delete_item.assert_not_called()
+    index.lambda_client.invoke.assert_not_called()
+
+
+@pytest.mark.unit
+@patch.dict(
+    os.environ,
+    {
+        "TRACKING_TABLE_NAME": "test-table",
+        "DELETE_DOCUMENT_FUNCTION_NAME": "delete-func",
+        "BASELINE_BUCKET": "test-baseline-bucket",
+    },
+)
+def test_lambda_handler_no_files():
+    """Test handling when test run has no files."""
+    mock_table = Mock()
+    index.dynamodb.Table.return_value = mock_table
+    mock_table.get_item.return_value = {"Item": {}}  # No Files key
+
+    # Mock S3 paginator
+    mock_paginator = Mock()
+    index.s3.get_paginator.return_value = mock_paginator
+    mock_paginator.paginate.return_value = []
+
+    # Reset mock for this test
+    index.lambda_client.reset_mock()
+
+    event = {"arguments": {"testRunIds": ["test1"]}}
+    context = Mock()
+
+    result = index.lambda_handler(event, context)
+
+    assert result is True
+    mock_table.delete_item.assert_called_once()
+    index.lambda_client.invoke.assert_not_called()
+
+
+@pytest.mark.unit
+@patch.dict(
+    os.environ,
+    {
+        "TRACKING_TABLE_NAME": "test-table",
+        "DELETE_DOCUMENT_FUNCTION_NAME": "delete-func",
+        "BASELINE_BUCKET": "test-baseline-bucket",
+    },
+)
+def test_lambda_handler_client_error():
+    """Test handling of DynamoDB client errors."""
+    mock_table = Mock()
+    index.dynamodb.Table.return_value = mock_table
+    mock_table.get_item.side_effect = ClientError(
+        {"Error": {"Code": "ResourceNotFoundException"}}, "GetItem"
+    )
+
+    # Mock S3 paginator
+    mock_paginator = Mock()
+    index.s3.get_paginator.return_value = mock_paginator
+    mock_paginator.paginate.return_value = []
+
+    # Reset mock for this test
+    index.lambda_client.reset_mock()
+
+    event = {"arguments": {"testRunIds": ["test1"]}}
+    context = Mock()
+
+    result = index.lambda_handler(event, context)
+
+    assert result is False
+    index.lambda_client.invoke.assert_not_called()
+
+
+@pytest.mark.unit
+def test_lambda_handler_missing_env_vars():
+    """Test handling of missing environment variables."""
+    mock_table = Mock()
+    index.dynamodb.Table.return_value = mock_table
+    mock_table.get_item.return_value = {}  # Test run not found
+
+    event = {"arguments": {"testRunIds": ["test1"]}}
+    context = Mock()
+
+    # Without environment variables, the Lambda handles gracefully
+    result = index.lambda_handler(event, context)
+    assert result is False
